@@ -1,0 +1,419 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.14.3
+      - name: Create project
+        run: |
+          mkdir -p "$(dirname "settings.gradle.kts")"
+          cat > 'settings.gradle.kts' <<'END_OF_FILE_0'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "ThermalCam"
+          include(":app")
+          END_OF_FILE_0
+          mkdir -p "$(dirname "build.gradle.kts")"
+          cat > 'build.gradle.kts' <<'END_OF_FILE_1'
+          plugins {
+              id("com.android.application") version "8.9.1" apply false
+              id("org.jetbrains.kotlin.android") version "2.0.21" apply false
+          }
+          END_OF_FILE_1
+          mkdir -p "$(dirname "gradle.properties")"
+          cat > 'gradle.properties' <<'END_OF_FILE_2'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          kotlin.code.style=official
+          END_OF_FILE_2
+          mkdir -p "$(dirname "app/build.gradle.kts")"
+          cat > 'app/build.gradle.kts' <<'END_OF_FILE_3'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.thermalcam.app"
+              compileSdk = 35
+              defaultConfig {
+                  applicationId = "com.thermalcam.app"
+                  minSdk = 26
+                  targetSdk = 35
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              buildTypes {
+                  release { isMinifyEnabled = false }
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("androidx.webkit:webkit:1.12.1")
+          }
+          END_OF_FILE_3
+          mkdir -p "$(dirname "app/src/main/AndroidManifest.xml")"
+          cat > 'app/src/main/AndroidManifest.xml' <<'END_OF_FILE_4'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.CAMERA" />
+              <uses-feature android:name="android.hardware.camera" android:required="false" />
+              <application
+                  android:label="@string/app_name"
+                  android:icon="@mipmap/ic_launcher"
+                  android:supportsRtl="true"
+                  android:theme="@style/AppTheme">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:screenOrientation="portrait"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          END_OF_FILE_4
+          mkdir -p "$(dirname "app/src/main/java/com/thermalcam/app/MainActivity.kt")"
+          cat > 'app/src/main/java/com/thermalcam/app/MainActivity.kt' <<'END_OF_FILE_5'
+          package com.thermalcam.app
+
+          import android.Manifest
+          import android.annotation.SuppressLint
+          import android.content.ContentValues
+          import android.content.pm.PackageManager
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.MediaStore
+          import android.util.Base64
+          import android.webkit.*
+          import android.widget.Toast
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.core.content.ContextCompat
+          import androidx.webkit.WebViewAssetLoader
+
+          class MainActivity : AppCompatActivity() {
+              private lateinit var web: WebView
+              private var pendingPermission: PermissionRequest? = null
+              private var fileCallback: ValueCallback<Array<Uri>>? = null
+
+              private val askCamera = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+                  val req = pendingPermission ?: return@registerForActivityResult
+                  if (ok) req.grant(arrayOf(PermissionRequest.RESOURCE_VIDEO_CAPTURE)) else req.deny()
+                  pendingPermission = null
+              }
+
+              private val pickImage = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+                  fileCallback?.onReceiveValue(if (uri != null) arrayOf(uri) else null)
+                  fileCallback = null
+              }
+
+              @SuppressLint("SetJavaScriptEnabled")
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  // Serve the page from a secure https origin so getUserMedia (live camera) is allowed
+                  val loader = WebViewAssetLoader.Builder()
+                      .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
+                      .build()
+
+                  web = WebView(this)
+                  setContentView(web)
+                  web.settings.apply {
+                      javaScriptEnabled = true
+                      domStorageEnabled = true
+                      mediaPlaybackRequiresUserGesture = false
+                  }
+                  web.addJavascriptInterface(Bridge(), "AndroidBridge")
+                  web.webViewClient = object : WebViewClient() {
+                      override fun shouldInterceptRequest(v: WebView, r: WebResourceRequest) =
+                          loader.shouldInterceptRequest(r.url)
+                  }
+                  web.webChromeClient = object : WebChromeClient() {
+                      override fun onPermissionRequest(request: PermissionRequest) {
+                          runOnUiThread {
+                              if (!request.resources.contains(PermissionRequest.RESOURCE_VIDEO_CAPTURE)) {
+                                  request.deny(); return@runOnUiThread
+                              }
+                              if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.CAMERA)
+                                  == PackageManager.PERMISSION_GRANTED) {
+                                  request.grant(arrayOf(PermissionRequest.RESOURCE_VIDEO_CAPTURE))
+                              } else {
+                                  pendingPermission = request
+                                  askCamera.launch(Manifest.permission.CAMERA)
+                              }
+                          }
+                      }
+                      override fun onShowFileChooser(v: WebView, cb: ValueCallback<Array<Uri>>, p: FileChooserParams): Boolean {
+                          fileCallback?.onReceiveValue(null)
+                          fileCallback = cb
+                          pickImage.launch("image/*")
+                          return true
+                      }
+                  }
+                  web.loadUrl("https://appassets.androidplatform.net/assets/index.html")
+              }
+
+              /** Lets the page save a snapshot to the phone's gallery: AndroidBridge.saveImage(dataUrl) */
+              inner class Bridge {
+                  @JavascriptInterface
+                  fun saveImage(dataUrl: String) {
+                      try {
+                          val bytes = Base64.decode(dataUrl.substringAfter(","), Base64.DEFAULT)
+                          val values = ContentValues().apply {
+                              put(MediaStore.Images.Media.DISPLAY_NAME, "thermal_${System.currentTimeMillis()}.jpg")
+                              put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                              put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/ThermalCam")
+                          }
+                          val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                          uri?.let { contentResolver.openOutputStream(it)?.use { s -> s.write(bytes) } }
+                          runOnUiThread { Toast.makeText(this@MainActivity, "נשמר בגלריה", Toast.LENGTH_SHORT).show() }
+                      } catch (e: Exception) {
+                          runOnUiThread { Toast.makeText(this@MainActivity, "השמירה נכשלה", Toast.LENGTH_SHORT).show() }
+                      }
+                  }
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onBackPressed() {
+                  if (web.canGoBack()) web.goBack() else super.onBackPressed()
+              }
+          }
+          END_OF_FILE_5
+          mkdir -p "$(dirname "app/src/main/res/values/strings.xml")"
+          cat > 'app/src/main/res/values/strings.xml' <<'END_OF_FILE_6'
+          <resources><string name="app_name">מצלמה תרמית</string></resources>
+          END_OF_FILE_6
+          mkdir -p "$(dirname "app/src/main/res/values/themes.xml")"
+          cat > 'app/src/main/res/values/themes.xml' <<'END_OF_FILE_7'
+          <resources>
+              <style name="AppTheme" parent="Theme.AppCompat.DayNight.NoActionBar">
+                  <item name="android:statusBarColor">#0d0c10</item>
+                  <item name="android:windowBackground">@android:color/black</item>
+              </style>
+          </resources>
+          END_OF_FILE_7
+          mkdir -p "$(dirname "app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml")"
+          cat > 'app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml' <<'END_OF_FILE_8'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@drawable/ic_bg" />
+              <foreground android:drawable="@drawable/ic_fg" />
+          </adaptive-icon>
+          END_OF_FILE_8
+          mkdir -p "$(dirname "app/src/main/res/drawable/ic_bg.xml")"
+          cat > 'app/src/main/res/drawable/ic_bg.xml' <<'END_OF_FILE_9'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android">
+              <gradient android:startColor="#320a5e" android:centerColor="#e8473e" android:endColor="#fca50a" android:angle="270"/>
+          </shape>
+          END_OF_FILE_9
+          mkdir -p "$(dirname "app/src/main/res/drawable/ic_fg.xml")"
+          cat > 'app/src/main/res/drawable/ic_fg.xml' <<'END_OF_FILE_10'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+              <path android:strokeColor="#FFFFFF" android:strokeWidth="4" android:fillColor="#00000000"
+                  android:pathData="M54,42a12,12 0 1,0 0.01,0zM54,26v10M54,72v10M26,54h10M72,54h10"/>
+          </vector>
+          END_OF_FILE_10
+          mkdir -p "$(dirname "app/src/main/assets/index.html")"
+          cat > 'app/src/main/assets/index.html' <<'END_OF_FILE_11'
+          <!DOCTYPE html>
+          <html lang="he" dir="rtl">
+          <head>
+          <meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1">
+          <title>מצלמה תרמית מדומה</title>
+          <meta name="claude:search" content="A phone camera app that recolours the live camera image or a photo in thermal-camera palettes such as ironbow, rainbow, white-hot and black-hot. It also has an infrared-spot mode that marks bright near-infrared light sources such as remote-control LEDs. Hebrew right-to-left interface with a dark viewfinder, palette chips, sliders and a centre crosshair readout. Also known as a heat-map camera filter or FLIR-style viewer.">
+          <link rel="preconnect" href="https://fonts.googleapis.com">
+          <link href="https://fonts.googleapis.com/css2?family=Rubik:wght@400;600;800&display=swap" rel="stylesheet">
+          <style>
+          /* VOICE: a precise field instrument, calm and honest about its limits
+             IDEA: the viewfinder of a handheld thermal imager
+             PICTURE: the live false-colour feed itself, full width, with crosshair and scale bar
+             COLOUR and TYPE: near-black housing, ironbow orange accent; Rubik
+             LAYOUT: title, viewfinder, palette chips, sliders, honest note */
+          :root{color-scheme:light dark;--bg:light-dark(#f3f1ee,#0d0c10);--panel:light-dark(#ffffff,#18161d);--ink:light-dark(#1b1a1f,#f1eee8);--mut:light-dark(#5f5b66,#a29dab);--acc:#f26b1d;--line:light-dark(#dedad4,#2a2731)}
+          :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+          *{box-sizing:border-box;min-width:0}
+          body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Rubik,system-ui,sans-serif;overflow-x:clip}
+          .wrap{max-width:760px;margin:0 auto;padding:16px max(4vw,14px) 40px}
+          button,select,input{font:inherit}
+          @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+          </style>
+          </head>
+          <body>
+          <div class="wrap">
+
+          <style>
+          h1{font-size:clamp(26px,6vw,38px);line-height:1.05;margin:6px 0 4px;font-weight:800;text-wrap:balance}
+          .sub{color:var(--mut);margin:0 0 14px;font-size:15px}
+          </style>
+          <h1>מצלמה תרמית מדומה</h1>
+          <p class="sub">צביעה בסגנון תרמי של תמונת המצלמה, ומצב לגילוי נקודות אור אינפרא־אדום. אין צורך בחומרה נוספת.</p>
+
+          <style>
+          .vf{position:relative;background:#000;border-radius:18px;overflow:hidden;aspect-ratio:3/4;max-height:72vh;margin-inline:auto;box-shadow:0 10px 30px #0006}
+          .vf canvas{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+          .xh{position:absolute;left:50%;top:50%;width:46px;height:46px;transform:translate(-50%,-50%);pointer-events:none}
+          .read{position:absolute;top:10px;inset-inline-start:10px;background:#000a;color:#fff;padding:6px 10px;border-radius:10px;font-size:14px;direction:rtl}
+          .read b{font-size:20px;font-variant-numeric:tabular-nums}
+          .scale{position:absolute;bottom:10px;inset-inline:10px;height:12px;border-radius:6px;border:1px solid #fff6}
+          .sl{position:absolute;bottom:24px;color:#fff;font-size:12px;text-shadow:0 1px 2px #000}
+          .empty{position:absolute;inset:0;display:grid;place-items:center;text-align:center;color:#ddd;padding:24px;gap:12px;align-content:center}
+          .big{background:var(--acc);color:#fff;border:0;border-radius:14px;padding:14px 22px;min-height:48px;font-weight:600;cursor:pointer}
+          .big:focus-visible,.chip:focus-visible,.btn:focus-visible{outline:3px solid #ffd27a;outline-offset:2px}
+          </style>
+          <div class="vf" id="vf">
+            <canvas id="out"></canvas>
+            <svg class="xh" viewBox="0 0 46 46" fill="none" stroke="#fff" stroke-width="2"><circle cx="23" cy="23" r="9"/><path d="M23 0v12M23 34v12M0 23h12M34 23h12"/></svg>
+            <div class="read" id="read">עוצמה יחסית במרכז: <b id="val">—</b></div>
+            <div class="scale" id="scale"></div>
+            <span class="sl" style="inset-inline-start:12px">קר</span><span class="sl" style="inset-inline-end:12px">חם</span>
+            <div class="empty" id="empty">
+              <div>בחר איך להתחיל</div>
+              <button class="big" id="live">הפעל מצלמה חיה</button>
+              <label class="big" for="file" style="display:inline-block">צלם תמונה או בחר מהגלריה</label>
+              <div id="msg" style="font-size:13px;color:#bbb;max-width:300px"></div>
+            </div>
+          </div>
+          <input type="file" id="file" accept="image/*" capture="environment" hidden>
+          <video id="vid" playsinline muted hidden></video>
+
+          <style>
+          .row{display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+          .chip,.btn{border:1px solid var(--line);background:var(--panel);color:var(--ink);border-radius:999px;padding:10px 16px;min-height:44px;cursor:pointer}
+          .chip[aria-pressed=true]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+          .ctl{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:12px 16px;margin-top:14px;display:grid;gap:10px}
+          .ctl label{display:grid;grid-template-columns:8.5em minmax(0,1fr) 3em;align-items:center;gap:10px;font-size:15px}
+          .ctl output{text-align:left;font-variant-numeric:tabular-nums;color:var(--mut)}
+          input[type=range]{width:100%;accent-color:var(--acc);height:32px}
+          #shot{width:100%;border-radius:14px;margin-top:12px;display:none}
+          </style>
+          <div class="row" id="modes" role="group" aria-label="מצב">
+            <button class="chip" data-m="thermal" aria-pressed="true">תרמי מדומה</button>
+            <button class="chip" data-m="ir" aria-pressed="false">גילוי אינפרא־אדום</button>
+          </div>
+          <div class="row" id="pals" role="group" aria-label="פלטה"></div>
+          <div class="ctl">
+            <label>ניגודיות<input type="range" id="con" min="50" max="300" value="140"><output id="conO"></output></label>
+            <label>טשטוש רעש<input type="range" id="blur" min="0" max="8" value="2"><output id="blurO"></output></label>
+            <label>סף אינפרא־אדום<input type="range" id="thr" min="180" max="254" value="235"><output id="thrO"></output></label>
+            <label style="grid-template-columns:auto 1fr"><input type="checkbox" id="auto" checked style="width:22px;height:22px;accent-color:var(--acc)"> טווח אוטומטי (כמו מצלמה תרמית אמיתית)</label>
+          </div>
+          <div class="row">
+            <button class="btn" id="freeze">הקפא</button>
+            <button class="btn" id="snap">צלם תמונה</button>
+            <button class="btn" id="flip">החלף מצלמה</button>
+            <label class="btn" for="file">תמונה חדשה</label>
+          </div>
+          <img id="shot" alt="תמונה שצולמה">
+          <p id="shotHint" style="display:none;color:var(--mut);font-size:14px;margin:6px 0 0">לחיצה ארוכה על התמונה כדי לשמור אותה.</p>
+
+          <style>
+          .note{margin-top:22px;border-inline-start:4px solid var(--acc);background:var(--panel);border-radius:12px;padding:14px 16px;font-size:15px}
+          .note h2{font-size:18px;margin:0 0 6px}
+          .note p{margin:6px 0}
+          </style>
+          <div class="note">
+            <h2>חשוב לדעת: זו לא מדידת חום</h2>
+            <p>חיישן מצלמה רגיל קולט אור באורכי גל של 0.4–1 מיקרון. קרינת חום של גופים בטמפרטורת החדר נמצאת בטווח 8–14 מיקרון, והחיישן לא קולט אותה בכלל. מה שנצבע כאן הוא <b>בהירות</b> ולא טמפרטורה. משטח לבן וקר ייראה "חם", וכוס תה כהה ייראה "קר".</p>
+            <p><b>מה כן עובד:</b> מצב גילוי אינפרא־אדום מסמן אור אינפרא־אדום קרוב (כ־850–940 ננומטר). זה האור של נורית שלט רחוק, של תאורת לילה במצלמות אבטחה ושל חלק מהמצלמות הנסתרות. במכשירים רבים המצלמה הקדמית מסננת פחות אינפרא־אדום, אז כדאי לנסות את שתיהן.</p>
+            <p>למדידת חום אמיתית צריך חיישן תרמי, כמו מודול FLIR One, InfiRay או Topdon שמתחבר לשקע הטלפון. יש גם טלפונים עם חיישן תרמי מובנה, כמו Cat S62 Pro וחלק מדגמי Ulefone ו־Blackview.</p>
+          </div>
+          </div>
+
+          <script>
+          {
+          const $=id=>document.getElementById(id);
+          const out=$('out'),ctx=out.getContext('2d',{willReadFrequently:true}),vid=$('vid');
+          const work=document.createElement('canvas'),wctx=work.getContext('2d',{willReadFrequently:true});
+          const PALS={
+            ironbow:['ironbow',[[0,'#000004'],[.2,'#320a5e'],[.4,'#9b179e'],[.6,'#e8473e'],[.8,'#fca50a'],[1,'#fcffa4']],'איירנבואו'],
+            rainbow:['rainbow',[[0,'#1a0066'],[.25,'#0047ff'],[.45,'#00e0c0'],[.6,'#5cff2e'],[.78,'#ffd400'],[.9,'#ff4a00'],[1,'#ffffff']],'קשת'],
+            white:['white',[[0,'#000'],[1,'#fff']],'לבן חם'],
+            black:['black',[[0,'#fff'],[1,'#000']],'שחור חם'],
+            lava:['lava',[[0,'#000'],[.35,'#5a0000'],[.6,'#d42a00'],[.85,'#ff9a1a'],[1,'#fff4c2']],'לבה']
+          };
+          const hex=h=>[1,3,5].map(i=>parseInt(h.length===4?h[(i+1)/2].repeat(2):h.slice(i,i+2),16));
+          function lut(stops){const t=new Uint8Array(768);for(let i=0;i<256;i++){const x=i/255;let k=0;while(k<stops.length-2&&x>stops[k+1][0])k++;const [a,ca]=stops[k],[b,cb]=stops[k+1];const f=(x-a)/(b-a||1),A=hex(ca),B=hex(cb);for(let c=0;c<3;c++)t[i*3+c]=A[c]+(B[c]-A[c])*f}return t}
+          const LUTS={};for(const k in PALS)LUTS[k]=lut(PALS[k][1]);
+          let pal='ironbow',mode='thermal',stream=null,facing='environment',frozen=false,still=null,raf=0;
+          function savePrefs(){try{localStorage.setItem('thermPrefs',JSON.stringify({pal,mode,con:$('con').value,blur:$('blur').value,thr:$('thr').value,auto:$('auto').checked}))}catch(e){}}
+          try{const p=JSON.parse(localStorage.getItem('thermPrefs')||'null');if(p){pal=p.pal in PALS?p.pal:pal;mode=p.mode||mode;['con','blur','thr'].forEach(k=>p[k]&&($(k).value=p[k]));$('auto').checked=p.auto!==false}}catch(e){}
+          $('pals').innerHTML=Object.keys(PALS).map(k=>`<button class="chip" data-p="${k}" aria-pressed="${k===pal}">${PALS[k][2]}</button>`).join('');
+          function paintScale(){const s=PALS[pal][1];$('scale').style.background=mode==='ir'?'linear-gradient(to left,#333,#ff2bd6)':`linear-gradient(to left,${s.map(([p,c])=>c+' '+p*100+'%').join(',')})`}
+          function syncUI(){document.querySelectorAll('[data-p]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.p===pal));document.querySelectorAll('[data-m]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.m===mode));['con','blur','thr'].forEach(k=>$(k+'O').textContent=$(k).value);paintScale();savePrefs();if(frozen||still)render()}
+          $('pals').onclick=e=>{const b=e.target.closest('[data-p]');if(b){pal=b.dataset.p;syncUI()}};
+          $('modes').onclick=e=>{const b=e.target.closest('[data-m]');if(b){mode=b.dataset.m;syncUI()}};
+          ['con','blur','thr','auto'].forEach(k=>$(k).addEventListener('input',syncUI));
+
+          function render(){
+            const src=still||vid;const sw=still?still.naturalWidth:vid.videoWidth,sh=still?still.naturalHeight:vid.videoHeight;if(!sw)return;
+            const scale=Math.min(1,480/Math.max(sw,sh));const W=Math.round(sw*scale),H=Math.round(sh*scale);
+            if(out.width!==W||out.height!==H){out.width=work.width=W;out.height=work.height=H}
+            const bl=+$('blur').value;wctx.filter=bl?`blur(${bl}px)`:'none';wctx.drawImage(src,0,0,W,H);wctx.filter='none';
+            const raw=wctx.getImageData(0,0,W,H).data;
+            if(mode==='ir'){drawIR(raw,W,H);return}
+            const img=ctx.createImageData(W,H),d=img.data,L=LUTS[pal],n=W*H,lum=new Uint8Array(n);
+            let lo=255,hi=0;for(let i=0,j=0;i<n;i++,j+=4){const y=(raw[j]*77+raw[j+1]*150+raw[j+2]*29)>>8;lum[i]=y;if(i%7===0){if(y<lo)lo=y;if(y>hi)hi=y}}
+            if(!$('auto').checked){lo=0;hi=255}const span=Math.max(12,hi-lo),con=$('con').value/100;
+            for(let i=0,j=0;i<n;i++,j+=4){let v=(lum[i]-lo)/span;v=.5+(v-.5)*con;v=v<0?0:v>1?1:v;const k=(v*255|0)*3;d[j]=L[k];d[j+1]=L[k+1];d[j+2]=L[k+2];d[j+3]=255}
+            ctx.putImageData(img,0,0);
+            const c=lum[(H>>1)*W+(W>>1)];$('val').textContent=Math.round(Math.max(0,Math.min(1,(c-lo)/span))*100);
+          }
+          function drawIR(raw,W,H){
+            const img=ctx.createImageData(W,H),d=img.data,thr=+$('thr').value,n=W*H,hit=new Uint8Array(n);let cnt=0;
+            for(let i=0,j=0;i<n;i++,j+=4){const r=raw[j],g=raw[j+1],b=raw[j+2],y=(r*77+g*150+b*29)>>8;
+              const ir=y>=thr&&(Math.max(r,g,b)-Math.min(r,g,b)<60||(b>g+15&&r>g+5));
+              if(ir){hit[i]=1;cnt++;d[j]=255;d[j+1]=43;d[j+2]=214}else{const q=y*.45;d[j]=d[j+1]=d[j+2]=q}d[j+3]=255}
+            ctx.putImageData(img,0,0);
+            const cs=12,gw=Math.ceil(W/cs),gh=Math.ceil(H/cs);ctx.strokeStyle='#ff2bd6';ctx.lineWidth=2;let spots=0;
+            for(let gy=0;gy<gh;gy++)for(let gx=0;gx<gw;gx++){let s=0;for(let y=gy*cs;y<Math.min(H,gy*cs+cs);y++)for(let x=gx*cs;x<Math.min(W,gx*cs+cs);x++)s+=hit[y*W+x];
+              if(s>3&&s<cs*cs*.9){spots++;ctx.beginPath();ctx.arc(gx*cs+cs/2,gy*cs+cs/2,cs*1.4,0,7);ctx.stroke()}}
+            $('val').textContent=spots?spots+' נקודות':'אין';
+          }
+          function loop(){if(!frozen)render();raf=requestAnimationFrame(loop)}
+
+          async function startLive(){
+            $('msg').textContent='';
+            try{
+              if(stream)stream.getTracks().forEach(t=>t.stop());
+              stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:{ideal:1280}},audio:false});
+              vid.srcObject=stream;await vid.play();still=null;frozen=false;$('freeze').textContent='הקפא';$('empty').style.display='none';
+              cancelAnimationFrame(raf);loop();
+            }catch(e){$('msg').textContent='הדפדפן לא אישר מצלמה חיה בעמוד הזה. אפשר לצלם תמונה דרך הכפתור למטה, או לפתוח את הקובץ מכתובת https משלך.'}
+          }
+          $('live').onclick=startLive;
+          $('flip').onclick=()=>{facing=facing==='environment'?'user':'environment';if(stream)startLive();else $('file').click()};
+          $('file').onchange=e=>{const f=e.target.files[0];if(!f)return;const im=new Image();im.onload=()=>{if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}cancelAnimationFrame(raf);still=im;$('empty').style.display='none';render()};im.src=URL.createObjectURL(f);e.target.value=''};
+          $('freeze').onclick=()=>{if(!stream)return;frozen=!frozen;$('freeze').textContent=frozen?'המשך':'הקפא'};
+          $('snap').onclick=()=>{if(!out.width)return;const u=out.toDataURL('image/jpeg',.9);if(window.AndroidBridge){AndroidBridge.saveImage(u)}$('shot').src=u;$('shot').style.display='block';$('shotHint').style.display='block'};
+          syncUI();
+          }
+          </script>
+          </body>
+          </html>
+          END_OF_FILE_11
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ThermalCam-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
